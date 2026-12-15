@@ -41,7 +41,49 @@ export const motivationSchema = z.enum([
   "important_quote",
 ]);
 
-export const metadataFilterSchema = z.record(z.string(), z.unknown());
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The most values one `anyOf` may list, and the most alternatives a filter may expand to. */
+export const MAX_ANY_OF_VALUES = 50;
+export const MAX_FILTER_ALTERNATIVES = 200;
+
+export function isAnyOfOperator(value: unknown): value is { anyOf: unknown[] } {
+  return isPlainObject(value)
+    && Object.keys(value).length === 1
+    && Array.isArray((value as { anyOf?: unknown }).anyOf);
+}
+
+/**
+ * Why a metadata filter is refused, or null when it is valid. A key whose value
+ * is `{ anyOf: [...] }` is the any-of operator; any other object key that starts
+ * with `$` is an operator Trove doesn't know, refused rather than silently
+ * matching nothing.
+ */
+export function metadataFilterProblem(filter: Record<string, unknown> | undefined): string | null {
+  if (!filter) return null;
+  let alternatives = 1;
+  for (const [key, value] of Object.entries(filter)) {
+    if (isAnyOfOperator(value)) {
+      if (value.anyOf.length === 0) return `anyOf on "${key}" lists no values.`;
+      if (value.anyOf.length > MAX_ANY_OF_VALUES) return `anyOf on "${key}" lists more than ${MAX_ANY_OF_VALUES} values.`;
+      alternatives *= value.anyOf.length * 2;
+      if (alternatives > MAX_FILTER_ALTERNATIVES) return "This filter combines too many anyOf values.";
+      continue;
+    }
+    if (isPlainObject(value) && Object.keys(value).some((k) => k.startsWith("$") || k === "anyOf")) {
+      return `Unknown filter operator on "${key}". The only operator is { "anyOf": [...] }.`;
+    }
+  }
+  return null;
+}
+
+export const metadataFilterSchema = z.record(z.string(), z.unknown()).superRefine((filter, ctx) => {
+  const problem = metadataFilterProblem(filter);
+  if (problem) ctx.addIssue({ code: "custom", message: problem });
+});
 
 export const graphSourceSchema = z.object({
   id: z.string().uuid(),
@@ -268,6 +310,9 @@ export const ingestInputSchema = z.object({
     "Optional caller-supplied idempotency key so retries replay the original ingest result safely.",
   ),
 });
+
+/** PUT /v1/sources/:externalId: an ingest under the caller's own id. */
+export const upsertSourceInputSchema = ingestInputSchema;
 
 export const evidenceRefSchema = z.object({
   sourceId: z.string().uuid().optional(),

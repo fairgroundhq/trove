@@ -22,6 +22,7 @@ import {
   isTextUnit,
   type ReadResult,
   type TextQuoteMatch,
+  type UpsertSourceResult,
 } from "./graphCore.js";
 import { slugify } from "./slug.js";
 import { contextForSpace } from "./spaces.js";
@@ -135,6 +136,30 @@ export async function ingest(
     ...result,
     ...(suggestedHubs.length > 0 ? { suggestedHubs } : {}),
   };
+}
+
+/**
+ * Create or replace a source under the caller's own id (PUT /v1/sources/:externalId).
+ * Same space and secret rules as `ingest`.
+ */
+export async function upsertSource(
+  store: GraphStore,
+  externalId: string,
+  input: IngestInput,
+  context?: GraphOperationContext,
+): Promise<UpsertSourceResult> {
+  const writeContext = contextForSpace(input.space, context, `${input.title}\n${input.contentText}`);
+  return store.upsertSource(externalId, input, writeContext);
+}
+
+/** Delete the caller's source under its own id, in the space it was written to. */
+export async function deleteSourceByExternalId(
+  store: GraphStore,
+  externalId: string,
+  space: "mine" | "team" | undefined,
+  context?: GraphOperationContext,
+): Promise<{ deleted: boolean }> {
+  return store.deleteSourceByExternalId(externalId, contextForSpace(space, context, ""));
 }
 
 export type ConnectInput = Omit<LinkInput, "predicate" | "weight"> & {

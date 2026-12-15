@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isAnyOfOperator } from "./contracts.js";
 import type {
   AnnotateInput,
   CaptureInput,
@@ -600,6 +601,16 @@ export type DeleteSourcesResult = {
   freedBytes: number;
 };
 
+/** What `upsertSource` did: added a new source, replaced the one under the id, or found it unchanged. */
+export type UpsertSourceOutcome = "created" | "replaced" | "unchanged";
+
+export type UpsertSourceResult = {
+  source: GraphSource;
+  textUnits: TextUnit[];
+  externalId: string;
+  outcome: UpsertSourceOutcome;
+};
+
 export type GraphStore = {
   /** Optional persistent cache for compiled Living Topic Briefs (Postgres 042_living_memory.sql). */
   readTopicBriefCache?(input: { ownerId: string; nodeId: string }): MaybePromise<TopicBriefCacheEntry | null>;
@@ -749,6 +760,15 @@ export type GraphStore = {
   /** Hard-delete imported sources (and their chunks, units, and annotations) in the caller's personal space. */
   deleteSources(sourceIds: string[], context?: GraphOperationContext): MaybePromise<DeleteSourcesResult>;
   /**
+   * Create or replace the caller's source under its own id. Same kind and text:
+   * only title, uri and metadata change. Other text: the old source and its
+   * units go and the new one takes the id, in one step. Never merges with
+   * another source that has the same text.
+   */
+  upsertSource(externalId: string, input: IngestInput, context?: GraphOperationContext): MaybePromise<UpsertSourceResult>;
+  /** Hard-delete the caller's source under its own id. Deleting an id that holds nothing is not an error. */
+  deleteSourceByExternalId(externalId: string, context?: GraphOperationContext): MaybePromise<{ deleted: boolean }>;
+  /**
    * Transactionally hard-delete every graph row, embedding, policy, receipt,
    * skill, task, and job belonging to `spaceId` before deleting or wiping a
    * space, preventing ON DELETE SET NULL leaks. Returns any R2/blob
@@ -824,25 +844,48 @@ function jsonbContainsValue(actual: unknown, expected: unknown): boolean {
 }
 
 /**
- * Postgres JSONB `@>` containment semantics in TypeScript:
+ * A filter as plain containment alternatives: the metadata matches when it
+ * contains any one of them. `{ k: { anyOf: [a, b] } }` becomes `{ k: a }`,
+ * `{ k: [a] }`, `{ k: b }`, `{ k: [b] }`, so a scalar value and an array holding
+ * the value both match. Null when the filter matches everything.
+ */
+export function metadataFilterAlternatives(
+  filter: Record<string, unknown> | undefined,
+): Array<Record<string, unknown>> | null {
+  if (!filter) return null;
+  const entries = Object.entries(filter).filter(([, value]) => value !== undefined);
+  if (entries.length === 0) return null;
+  let alternatives: Array<Record<string, unknown>> = [{}];
+  for (const [key, value] of entries) {
+    const options = isAnyOfOperator(value) ? value.anyOf.flatMap((item) => [item, [item]]) : [value];
+    alternatives = alternatives.flatMap((alt) => options.map((option) => ({ ...alt, [key]: option })));
+  }
+  return alternatives;
+}
+
+/**
+ * Postgres JSONB `@>` containment semantics in TypeScript, plus `anyOf`:
  * - Empty or undefined filter matches everything (`true`).
  * - Missing metadata does not match a non-empty filter (`false`).
  * - Every own key in `filter` must exist as an own key on `metadata` whose value
  *   contains the expected value (recursive for plain objects; array containment
  *   requires every expected element to be contained by at least one actual
  *   element; strict `===` for primitives and `null`).
+ * - `{ key: { anyOf: [...] } }` matches when the value equals, or the array
+ *   holds, any listed item (see `metadataFilterAlternatives`).
  */
 export function matchesMetadataFilter(
   metadata: Record<string, unknown> | undefined,
   filter: Record<string, unknown> | undefined,
 ): boolean {
-  if (!filter) return true;
-  const entries = Object.entries(filter).filter(([, value]) => value !== undefined);
-  if (entries.length === 0) return true;
+  const alternatives = metadataFilterAlternatives(filter);
+  if (!alternatives) return true;
   if (!metadata || !isPlainMetadataObject(metadata)) return false;
-  return entries.every(
-    ([key, expected]) =>
-      Object.prototype.hasOwnProperty.call(metadata, key) && jsonbContainsValue(metadata[key], expected),
+  return alternatives.some((alternative) =>
+    Object.entries(alternative).every(
+      ([key, expected]) =>
+        Object.prototype.hasOwnProperty.call(metadata, key) && jsonbContainsValue(metadata[key], expected),
+    ),
   );
 }
 
