@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,9 +31,11 @@ import {
   readSourceInputSchema,
   runJobInputSchema,
   updateInputSchema,
+  upsertSourceInputSchema,
   writeSpaceSchema,
+  type IngestInput,
 } from "./contracts.js";
-import { ingest } from "./agentOps.js";
+import { deleteSourceByExternalId, ingest, upsertSource } from "./agentOps.js";
 import {
   deleteCleanupSources,
   deleteSourcesInputSchema,
@@ -75,6 +77,7 @@ import { createGraphStore } from "./createStore.js";
 import {
   ownerScope,
   type GraphEvent,
+  type GraphOperationContext,
   type GraphStore,
 } from "./graphCore.js";
 import { isSmokeEvent } from "./events.js";
@@ -184,6 +187,7 @@ import { runLifecycleDailyPass, startLifecycleDaily } from "./lifecycleDaily.js"
 import { createClerkClient } from "@clerk/backend";
 import { createAdminOrgsRouter } from "./routes/adminOrgs.js";
 import { createHealthRouter } from "./routes/health.js";
+import { buildOpenApiDocument } from "./openapi.js";
 import { createGraphRouter, dashboardScope } from "./routes/graph.js";
 import { createMemoryRouter, liveOwnerForOperation, parseJsonOrThrow } from "./routes/memory.js";
 import { createPolicyRouter } from "./routes/policy.js";
@@ -786,6 +790,10 @@ app.use("/mcp", cors({
 
 // Mount modular domain routers (health/readiness, graph/events, core memory CRUD, Wave 2 policy/receipts/skills, admin orgs).
 app.route("/", createHealthRouter({ store, driver, authorizeRequest, resolveAuthMode: getAuthMode }));
+
+// The published contract for the source and read routes; public, like /health.
+const openApiDocument = buildOpenApiDocument();
+app.get("/v1/openapi.json", (context) => context.json(openApiDocument));
 app.route("/", createGraphRouter({ store, authorizeRequest }));
 app.route("/", createMemoryRouter({
   store,
@@ -1137,7 +1145,125 @@ app.post("/v1/sources/upload", async (context) => {
   const auth = await authorizeRequest(context.req.raw.headers, ["graph:write:ingest"]);
   if (auth instanceof Response) return auth;
   enforceRateLimit(auth, "ingest");
+  return uploadSource(context, auth, null);
+});
 
+// The caller's own id for a source: PUT creates or replaces it, DELETE removes it.
+app.put("/v1/sources/:externalId/file", async (context) => {
+  const auth = await authorizeRequest(context.req.raw.headers, ["graph:write:ingest"]);
+  if (auth instanceof Response) return auth;
+  enforceRateLimit(auth, "ingest");
+  const externalId = parseExternalId(context.req.param("externalId"));
+  if (!externalId) return invalidExternalId(context);
+  return uploadSource(context, auth, externalId);
+});
+
+app.put("/v1/sources/:externalId", async (context) => {
+  const auth = await authorizeRequest(context.req.raw.headers, ["graph:write:ingest"]);
+  if (auth instanceof Response) return auth;
+  enforceRateLimit(auth, "ingest");
+  const externalId = parseExternalId(context.req.param("externalId"));
+  if (!externalId) return invalidExternalId(context);
+  const input = await parseJsonOrThrow(context.req.json(), upsertSourceInputSchema);
+  const key = idempotencyKeyFrom(context, input.idempotencyKey);
+  if (key instanceof Response) return key;
+  const { idempotencyKey: _key, ...ingestInput } = input;
+  const op = operationContextFromAuth(auth);
+  return idempotentWrite(context, op, "upsert_source", key, hashRequest({ externalId, ...ingestInput }), async () => {
+    const importBytes = Buffer.byteLength(ingestInput.contentText, "utf8");
+    await assertRoomToWrite(auth, { space: ingestInput.space, revises: false, importBytes });
+    const result = await upsertSource(store, externalId, ingestInput, op);
+    if (result.outcome !== "unchanged") recordImportAdded(auth, ingestInput.space, importBytes);
+    return { status: result.outcome === "created" ? 201 : 200, body: result };
+  });
+});
+
+app.delete("/v1/sources/:externalId", async (context) => {
+  const auth = await authorizeRequest(context.req.raw.headers, ["graph:write:ingest"]);
+  if (auth instanceof Response) return auth;
+  enforceRateLimit(auth, "write");
+  const externalId = parseExternalId(context.req.param("externalId"));
+  if (!externalId) return invalidExternalId(context);
+  const rawSpace = context.req.query("space");
+  const space = rawSpace === undefined ? undefined : writeSpaceSchema.safeParse(rawSpace).data;
+  if (rawSpace !== undefined && !space) {
+    return context.json({ error: "invalid_input", message: "space must be \"mine\" or \"team\"." }, 400);
+  }
+  const key = idempotencyKeyFrom(context, undefined);
+  if (key instanceof Response) return key;
+  const op = operationContextFromAuth(auth);
+  return idempotentWrite(context, op, "delete_source", key, hashRequest({ externalId, space }), async () => ({
+    status: 200,
+    body: await deleteSourceByExternalId(store, externalId, space, op),
+  }));
+});
+
+/** A caller's source id: 1–200 characters of letters, digits and . _ : @ - */
+function parseExternalId(raw: string): string | null {
+  const decoded = decodeURIComponent(raw);
+  return /^[A-Za-z0-9._:@-]{1,200}$/.test(decoded) ? decoded : null;
+}
+
+function invalidExternalId(context: HonoContext): Response {
+  return context.json({
+    error: "invalid_external_id",
+    message: "externalId must be 1-200 characters of letters, digits, '.', '_', ':', '@' or '-'.",
+  }, 400);
+}
+
+/** The `Idempotency-Key` header, else a body field; a 400 when it is malformed. */
+function idempotencyKeyFrom(context: HonoContext, fromBody: string | undefined): string | undefined | Response {
+  const key = context.req.header("idempotency-key")?.trim() || fromBody?.trim() || undefined;
+  if (key !== undefined && key.length > 128) {
+    return context.json({ error: "invalid_input", message: "Idempotency-Key must be at most 128 characters." }, 400);
+  }
+  return key;
+}
+
+function hashRequest(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+/**
+ * Runs a write once per Idempotency-Key: a repeat with the same request gets the
+ * first answer back (with `Idempotent-Replayed: true`); the same key with a
+ * different request is a 409. Only successful answers are kept, so a failed
+ * write can be retried under its key.
+ */
+async function idempotentWrite(
+  context: HonoContext,
+  op: GraphOperationContext | undefined,
+  operation: string,
+  key: string | undefined,
+  requestHash: string,
+  run: () => Promise<{ status: 200 | 201; body: unknown }>,
+): Promise<Response> {
+  if (!key) {
+    const { status, body } = await run();
+    return context.json(body, status);
+  }
+  const ownerId = op?.ownerId ?? null;
+  const cached = await receiptStore.getIdempotentResult<{ requestHash: string; status: 200 | 201; body: unknown }>(
+    ownerId,
+    operation,
+    key,
+  );
+  if (cached) {
+    if (cached.requestHash !== requestHash) {
+      return context.json({
+        error: "idempotency_conflict",
+        message: "This Idempotency-Key was already used for a different request.",
+      }, 409);
+    }
+    context.header("Idempotent-Replayed", "true");
+    return context.json(cached.body, cached.status);
+  }
+  const { status, body } = await run();
+  await receiptStore.saveIdempotentResult(ownerId, operation, key, { requestHash, status, body });
+  return context.json(body, status);
+}
+
+async function uploadSource(context: HonoContext, auth: AuthContext, externalId: string | null): Promise<Response> {
   let formData: FormData;
   try {
     formData = await context.req.formData();
@@ -1210,6 +1336,48 @@ app.post("/v1/sources/upload", async (context) => {
   }
 
   const op = operationContextFromAuth(auth);
+  const key = idempotencyKeyFrom(context, readOptionalFormString(formData.get("idempotencyKey")));
+  if (key instanceof Response) return key;
+  const requestHash = hashRequest({
+    externalId,
+    file: createHash("sha256").update(bytes).digest("hex"),
+    filename,
+    mimeType,
+    title,
+    uri,
+    caption,
+    contentText,
+    space,
+    metadata,
+  });
+  try {
+    return await idempotentWrite(context, op, externalId ? "upsert_source_file" : "upload_source", key, requestHash, () =>
+      storeUpload({ auth, op, externalId, bytes, filename, mimeType, sourceKind, title, uri, caption, contentText, space, metadata }));
+  } catch (error) {
+    if (error instanceof DocumentExtractionError) {
+      return context.json({ error: error.code, message: error.message }, 422);
+    }
+    throw error;
+  }
+}
+
+/** Extract an uploaded file's text and store it as a source (new, or under the caller's id). */
+async function storeUpload(upload: {
+  auth: AuthContext;
+  op: ReturnType<typeof operationContextFromAuth>;
+  externalId: string | null;
+  bytes: Uint8Array;
+  filename: string;
+  mimeType: string;
+  sourceKind: IngestInput["kind"];
+  title: string;
+  uri: string | undefined;
+  caption: string | undefined;
+  contentText: string | undefined;
+  space: "mine" | "team" | undefined;
+  metadata: Record<string, unknown>;
+}): Promise<{ status: 200 | 201; body: unknown }> {
+  const { auth, op, externalId, bytes, filename, mimeType, sourceKind, title, uri, caption, contentText, space, metadata } = upload;
   const targetOwnerId = resolveUploadOwnerId(op, space);
   const quota = await assertRoomForMediaUpload(auth, { space, byteSize: bytes.byteLength });
 
@@ -1271,7 +1439,7 @@ app.post("/v1/sources/upload", async (context) => {
 
     assertNoSecretsInTeamMedia(space, title, extracted.text);
 
-    const result = await ingest(store, {
+    const sourceInput: IngestInput = {
       kind: sourceKind,
       title,
       ...(uri ? { uri } : {}),
@@ -1287,7 +1455,10 @@ app.post("/v1/sources/upload", async (context) => {
       ...(storageUri ? { storageUri } : {}),
       mimeType,
       byteSize: bytes.byteLength,
-    }, op);
+    };
+    const result = externalId
+      ? await upsertSource(store, externalId, sourceInput, op)
+      : { ...(await ingest(store, sourceInput, op)), outcome: "created" as const };
 
     if (quota && billingStore && auth.identity) {
       billingStore.noteStorageAdded(quota.ownerId, bytes.byteLength);
@@ -1309,23 +1480,24 @@ app.post("/v1/sources/upload", async (context) => {
       count: result.textUnits.length,
     });
 
-    return context.json({
-      source: result.source,
-      textUnits: result.textUnits,
-      ...(result.suggestedHubs ? { suggestedHubs: result.suggestedHubs } : {}),
-      extraction: extracted.extraction,
-      document: extracted.document ?? null,
-    }, 201);
+    return {
+      status: result.outcome === "created" ? 201 : 200,
+      body: {
+        source: result.source,
+        textUnits: result.textUnits,
+        ...("suggestedHubs" in result && result.suggestedHubs ? { suggestedHubs: result.suggestedHubs } : {}),
+        ...(externalId ? { externalId, outcome: result.outcome } : {}),
+        extraction: extracted.extraction,
+        document: extracted.document ?? null,
+      },
+    };
   } catch (error) {
     if (uploadedObjectKey && blobConfig) {
       await deleteObject(blobConfig, uploadedObjectKey).catch(() => {});
     }
-    if (error instanceof DocumentExtractionError) {
-      return context.json({ error: error.code, message: error.message }, 422);
-    }
     throw error;
   }
-});
+}
 
 // Step 1 of multimodal upload: validate MIME + quotas and return a SigV4 PUT URL.
 app.post("/v1/sources/upload-url", async (context) => {

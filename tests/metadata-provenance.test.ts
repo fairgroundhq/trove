@@ -1391,46 +1391,46 @@ describe("PgGraphStore SQL builders with JSONB metadata filtering", () => {
   it("injects JSONB @> containment clauses with accurate parameter numbering when hasMetadataFilter = true", () => {
     for (const vectors of ["computed", "stored"] as const) {
       const lexNode = lexicalNodeSearchSql(vectors, true);
-      assert.match(lexNode, /n\.metadata @> \$9::jsonb/);
-      assert.match(lexNode, /s_m\.metadata @> \$9::jsonb/);
+      assert.match(lexNode, /jsonb_array_elements\(\$9::jsonb\) as mf\(alt\) where n\.metadata @> mf\.alt/);
+      assert.match(lexNode, /jsonb_array_elements\(\$9::jsonb\) as mf\(alt\) where s_m\.metadata @> mf\.alt/);
 
       const lexUnit = lexicalUnitSearchSql(vectors, true);
       assert.match(lexUnit, /join source s on s\.id = tu\.source_id/);
-      assert.match(lexUnit, /s\.metadata @> \$6::jsonb/);
+      assert.match(lexUnit, /jsonb_array_elements\(\$6::jsonb\) as mf\(alt\) where s\.metadata @> mf\.alt/);
     }
 
     // Semantic node search injects the metadata filter inside the HNSW probe (candidates CTE)
     // for both legacy and tenantReady converted layouts.
     const semNodeLegacy = semanticNodeSearchSql(1, LEGACY_EMBEDDING_LAYOUT, true);
-    assert.match(semNodeLegacy, /n\.metadata @> \$11::jsonb/);
-    assert.match(semNodeLegacy, /s_m\.metadata @> \$11::jsonb/);
+    assert.match(semNodeLegacy, /jsonb_array_elements\(\$11::jsonb\) as mf\(alt\) where n\.metadata @> mf\.alt/);
+    assert.match(semNodeLegacy, /jsonb_array_elements\(\$11::jsonb\) as mf\(alt\) where s_m\.metadata @> mf\.alt/);
 
     const semNodeConverted = semanticNodeSearchSql(2, convertedLayout, true);
     assert.match(semNodeConverted, /join node_revision nr on nr\.id = e\.owner_id/);
     assert.match(semNodeConverted, /join node n on n\.id = nr\.node_id/);
-    assert.match(semNodeConverted, /n\.metadata @> \$12::jsonb/);
-    assert.match(semNodeConverted, /s_m\.metadata @> \$12::jsonb/);
+    assert.match(semNodeConverted, /jsonb_array_elements\(\$12::jsonb\) as mf\(alt\) where n\.metadata @> mf\.alt/);
+    assert.match(semNodeConverted, /jsonb_array_elements\(\$12::jsonb\) as mf\(alt\) where s_m\.metadata @> mf\.alt/);
 
     // Semantic unit search joins source and filters s.metadata @> $7::jsonb inside the HNSW probe.
     for (const layout of [LEGACY_EMBEDDING_LAYOUT, convertedLayout]) {
       const semUnit = semanticUnitSearchSql(layout, true);
       assert.match(semUnit, /join source s on s\.id = tc\.source_id/);
-      assert.match(semUnit, /s\.metadata @> \$7::jsonb/);
+      assert.match(semUnit, /jsonb_array_elements\(\$7::jsonb\) as mf\(alt\) where s\.metadata @> mf\.alt/);
     }
 
     // Grep node & unit SQL adjust metadata param index based on prefilter flag ($6 vs $5).
     const grepNodePrefilter = grepNodeSql("~*", true, true);
-    assert.match(grepNodePrefilter, /n\.metadata @> \$6::jsonb/);
-    assert.match(grepNodePrefilter, /s_m\.metadata @> \$6::jsonb/);
+    assert.match(grepNodePrefilter, /jsonb_array_elements\(\$6::jsonb\) as mf\(alt\) where n\.metadata @> mf\.alt/);
+    assert.match(grepNodePrefilter, /jsonb_array_elements\(\$6::jsonb\) as mf\(alt\) where s_m\.metadata @> mf\.alt/);
 
     const grepNodeNoPrefilter = grepNodeSql("~*", false, true);
-    assert.match(grepNodeNoPrefilter, /n\.metadata @> \$5::jsonb/);
-    assert.match(grepNodeNoPrefilter, /s_m\.metadata @> \$5::jsonb/);
+    assert.match(grepNodeNoPrefilter, /jsonb_array_elements\(\$5::jsonb\) as mf\(alt\) where n\.metadata @> mf\.alt/);
+    assert.match(grepNodeNoPrefilter, /jsonb_array_elements\(\$5::jsonb\) as mf\(alt\) where s_m\.metadata @> mf\.alt/);
 
     const grepUnitPrefilter = grepUnitSql("~*", true, true);
-    assert.match(grepUnitPrefilter, /s\.metadata @> \$6::jsonb/);
+    assert.match(grepUnitPrefilter, /jsonb_array_elements\(\$6::jsonb\) as mf\(alt\) where s\.metadata @> mf\.alt/);
 
     const grepUnitNoPrefilter = grepUnitSql("~*", false, true);
-    assert.match(grepUnitNoPrefilter, /s\.metadata @> \$5::jsonb/);
+    assert.match(grepUnitNoPrefilter, /jsonb_array_elements\(\$5::jsonb\) as mf\(alt\) where s\.metadata @> mf\.alt/);
   });
 });

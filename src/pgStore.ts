@@ -92,6 +92,9 @@ import {
   type SourceSummary,
   type TextQuoteMatch,
   type TopicBriefCacheEntry,
+  type UpsertSourceOutcome,
+  type UpsertSourceResult,
+  metadataFilterAlternatives,
 } from "./graphCore.js";
 import {
   CLEANUP_MAX_NOTES,
@@ -312,16 +315,20 @@ const likeOperatorFor = (operator: GrepOperator): "like" | "ilike" => (operator 
  * Normalize an optional metadata containment filter into a JSON string for `$n::jsonb`,
  * or `null` when absent / empty (no-op filter).
  */
+/** The filter as a JSON array of containment alternatives (see `metadataMatchSql`), or null for none. */
 function activeMetadataFilter(filter: Record<string, unknown> | undefined): string | null {
-  if (!filter) return null;
-  const entries = Object.entries(filter).filter(([, value]) => value !== undefined);
-  if (entries.length === 0) return null;
-  return JSON.stringify(Object.fromEntries(entries));
+  const alternatives = metadataFilterAlternatives(filter);
+  return alternatives ? JSON.stringify(alternatives) : null;
+}
+
+/** True when `column` contains any one of the filter's alternatives (a JSON array param). */
+function metadataMatchSql(column: string, filterParam: string): string {
+  return `exists (select 1 from jsonb_array_elements(${filterParam}::jsonb) as mf(alt) where ${column} @> mf.alt)`;
 }
 
 /**
- * Node metadata containment predicate using Postgres JSONB `@>`:
- * a node matches when `node.metadata @> filter` OR at least one visible
+ * Node metadata containment predicate using Postgres JSONB `@>` (any one of
+ * the filter's alternatives): a node matches when `node.metadata @> filter` OR at least one visible
  * annotation (direct `source_id` or via `text_unit_id -> text_unit.source_id`)
  * points to a visible source whose `source.metadata @> filter`.
  */
@@ -332,7 +339,7 @@ function nodeMetadataFilterSql(
   ownersParam: string,
 ): string {
   return `(
-    ${nodeAlias}.metadata @> ${filterParam}::jsonb
+    ${metadataMatchSql(`${nodeAlias}.metadata`, filterParam)}
     or exists (
       select 1
       from annotation a
@@ -341,7 +348,7 @@ function nodeMetadataFilterSql(
       where a.node_id = ${nodeAlias}.id
         and (${unscopedParam} or a.owner_id = any(${ownersParam}::uuid[]))
         and (${unscopedParam} or s_m.owner_id = any(${ownersParam}::uuid[]))
-        and s_m.metadata @> ${filterParam}::jsonb
+        and ${metadataMatchSql("s_m.metadata", filterParam)}
     )
   )`;
 }
@@ -390,7 +397,7 @@ export function grepUnitSql(operator: GrepOperator, prefilter: boolean, hasMetad
   const guard = prefilter ? ` and tu.text ${likeOperatorFor(operator)} $5` : "";
   const metadataParam = prefilter ? "$6" : "$5";
   const metadataGuard = hasMetadataFilter
-    ? ` and ($3 or s.owner_id = any($4::uuid[])) and s.metadata @> ${metadataParam}::jsonb`
+    ? ` and ($3 or s.owner_id = any($4::uuid[])) and ${metadataMatchSql("s.metadata", metadataParam)}`
     : "";
   return `
         select tu.id, tu.source_id, tu.ordinal, tu.text, s.title, s.uri, s.metadata
@@ -493,7 +500,7 @@ export const lexicalNodeSearchSql = (vectors: SearchVectors, hasMetadataFilter =
 export const lexicalUnitSearchSql = (vectors: SearchVectors, hasMetadataFilter = false): string => {
   const sourceJoin = hasMetadataFilter ? "\n       join source s on s.id = tu.source_id" : "";
   const metadataGuard = hasMetadataFilter
-    ? "\n         and ($3 or s.owner_id = any($4::uuid[]))\n         and s.metadata @> $6::jsonb"
+    ? `\n         and ($3 or s.owner_id = any($4::uuid[]))\n         and ${metadataMatchSql("s.metadata", "$6")}`
     : "";
   return `with q as (select $5::tsquery as query)
        select tu.id, tu.source_id, tu.ordinal, tu.section_path, tu.char_start, tu.char_end, tu.text, tu.content_sha256,
@@ -664,7 +671,7 @@ export function semanticUnitSearchSql(
     : "and ($3 or tc.owner_id = any($4::uuid[]))";
   const sourceJoin = hasMetadataFilter ? "\n         join source s on s.id = tc.source_id" : "";
   const metadataFilter = hasMetadataFilter
-    ? "\n           and ($3 or s.owner_id = any($4::uuid[]))\n           and s.metadata @> $7::jsonb"
+    ? `\n           and ($3 or s.owner_id = any($4::uuid[]))\n           and ${metadataMatchSql("s.metadata", "$7")}`
     : "";
   return `select tu.id, tu.source_id, tu.ordinal, tu.section_path, tu.char_start, tu.char_end, tu.text, tu.content_sha256, chunk.distance
        from (
@@ -868,113 +875,7 @@ export class PgGraphStore implements GraphStore {
     try {
       await client.query("begin");
       const actorUuid = await this.actorUuidForContext(client, context);
-      const ownerId = ownerScope(context).ownerId;
-      const sourceId = randomUUID();
-      const contentSha256 = sha256(input.contentText);
-      const sourceResult = await client.query(
-        `insert into source (
-           id, kind, uri, title, content_sha256, content_text, metadata, created_by, owner_id,
-           storage_uri, mime_type, byte_size
-         )
-         values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12)
-         on conflict (kind, content_sha256, coalesce(owner_id, '00000000-0000-0000-0000-000000000000'::uuid))
-         do update set
-           title = excluded.title,
-           metadata = excluded.metadata,
-           storage_uri = coalesce(excluded.storage_uri, source.storage_uri),
-           mime_type = coalesce(excluded.mime_type, source.mime_type),
-           byte_size = coalesce(excluded.byte_size, source.byte_size)
-         returning id, kind, title, uri, content_sha256, storage_uri, mime_type, byte_size, metadata, created_at`,
-        [
-          sourceId,
-          input.kind,
-          input.uri ?? null,
-          input.title,
-          contentSha256,
-          input.contentText,
-          JSON.stringify(input.metadata),
-          actorUuid,
-          ownerId,
-          input.storageUri ?? null,
-          input.mimeType ?? null,
-          input.byteSize ?? null,
-        ],
-      );
-      const source = mapSource(sourceResult.rows[0]);
-      const units = splitTextUnits(source.id, input.contentText);
-
-      if (units.length > 0) {
-        const unitPayload = units.map((unit) => ({
-          id: unit.id,
-          source_id: unit.sourceId,
-          ordinal: unit.ordinal,
-          section_path: unit.sectionPath,
-          char_start: unit.charStart,
-          char_end: unit.charEnd,
-          text: unit.text,
-          token_count: estimateTokenCount(unit.text),
-          content_sha256: unit.contentSha256,
-        }));
-        await client.query(
-          `insert into text_unit (
-             id, source_id, ordinal, section_path, char_start, char_end, text, token_count, content_sha256, metadata, owner_id
-           )
-           select t.id, t.source_id, t.ordinal, t.section_path, t.char_start, t.char_end,
-                  t.text, t.token_count, t.content_sha256, '{}'::jsonb, $2
-           from jsonb_to_recordset($1::jsonb) as t(
-             id uuid, source_id uuid, ordinal int, section_path text[], char_start int,
-             char_end int, text text, token_count int, content_sha256 text
-           )
-           on conflict (source_id, ordinal) do nothing`,
-          [JSON.stringify(unitPayload), ownerId],
-        );
-      }
-
-      // The chunks the vector index is built on, written in the same
-      // transaction as the units they cover so a source is never half-chunked.
-      // Same builder the refresh job uses to chunk older sources, so a
-      // backfilled chunk is byte-identical to a freshly ingested one.
-      const chunks = buildTextChunks(source.id, source.title, units);
-      if (chunks.length > 0) {
-        const chunkPayload = chunks.map((chunk) => ({
-          id: chunk.id,
-          source_id: chunk.sourceId,
-          ordinal: chunk.ordinal,
-          first_ordinal: chunk.firstOrdinal,
-          last_ordinal: chunk.lastOrdinal,
-          section_path: chunk.sectionPath,
-          context_prefix: chunk.contextPrefix,
-          text: chunk.text,
-          token_count: estimateTokenCount(chunkEmbeddingInput(chunk)),
-          content_sha256: chunk.contentSha256,
-        }));
-        await client.query(
-          `insert into text_chunk (
-             id, source_id, owner_id, ordinal, first_ordinal, last_ordinal,
-             section_path, context_prefix, text, token_count, content_sha256
-           )
-           select t.id, t.source_id, $2, t.ordinal, t.first_ordinal, t.last_ordinal,
-                  t.section_path, t.context_prefix, t.text, t.token_count, t.content_sha256
-           from jsonb_to_recordset($1::jsonb) as t(
-             id uuid, source_id uuid, ordinal int, first_ordinal int, last_ordinal int,
-             section_path text[], context_prefix text, text text, token_count int, content_sha256 text
-           )
-           on conflict (source_id, ordinal) do nothing`,
-          [JSON.stringify(chunkPayload), ownerId],
-        );
-      }
-
-      await this.recordEvent(
-        client,
-        "ingest",
-        "source",
-        source.id,
-        { title: source.title, kind: source.kind },
-        null,
-        context,
-        actorUuid,
-      );
-      await this.enqueueRequests(client, maintenanceRequests({ lint: true, embeddings: true }, ownerScope(context)), context, actorUuid);
+      const source = await this.insertSourceWithClient(client, input, context, actorUuid, null);
       await client.query("commit");
 
       const textUnits = await this.textUnitsForSource(source.id);
@@ -986,6 +887,208 @@ export class PgGraphStore implements GraphStore {
     } finally {
       client.release();
     }
+  }
+
+  async upsertSource(externalId: string, input: IngestInput, context?: GraphOperationContext): Promise<UpsertSourceResult> {
+    const ownerId = ownerScope(context).ownerId;
+    const client = await this.pool.connect();
+    try {
+      await client.query("begin");
+      // Two writes to one id wait for each other here; the second sees the first's row.
+      await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`source:${ownerId ?? ""}:${externalId}`]);
+      const actorUuid = await this.actorUuidForContext(client, context);
+      const existing = await client.query(
+        `select id, kind, content_sha256 from source
+         where external_id = $1
+           and coalesce(owner_id, '00000000-0000-0000-0000-000000000000'::uuid)
+             = coalesce($2::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+         for update`,
+        [externalId, ownerId],
+      );
+      const current = existing.rows[0] as { id: string; kind: string; content_sha256: string } | undefined;
+      let source: GraphSource;
+      let outcome: UpsertSourceOutcome;
+      if (current && current.kind === input.kind && current.content_sha256 === sha256(input.contentText)) {
+        const updated = await client.query(
+          `update source set title = $2, uri = $3, metadata = $4::jsonb,
+             storage_uri = coalesce($5, storage_uri), mime_type = coalesce($6, mime_type), byte_size = coalesce($7, byte_size)
+           where id = $1
+           returning id, kind, title, uri, content_sha256, storage_uri, mime_type, byte_size, metadata, created_at`,
+          [current.id, input.title, input.uri ?? null, JSON.stringify(input.metadata), input.storageUri ?? null, input.mimeType ?? null, input.byteSize ?? null],
+        );
+        source = mapSource(updated.rows[0]);
+        outcome = "unchanged";
+      } else {
+        if (current) await this.deleteOwnedSourcesWithClient(client, [current.id], context, actorUuid);
+        source = await this.insertSourceWithClient(client, input, context, actorUuid, externalId);
+        outcome = current ? "replaced" : "created";
+      }
+      await client.query("commit");
+
+      const textUnits = await this.textUnitsForSource(source.id);
+      this.servedUnits.mark(textUnits.map((unit) => unit.id), context);
+      return { source, textUnits, externalId, outcome };
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async deleteSourceByExternalId(externalId: string, context?: GraphOperationContext): Promise<{ deleted: boolean }> {
+    const ownerId = ownerScope(context).ownerId;
+    const client = await this.pool.connect();
+    try {
+      await client.query("begin");
+      await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`source:${ownerId ?? ""}:${externalId}`]);
+      const found = await client.query(
+        `select id from source
+         where external_id = $1
+           and coalesce(owner_id, '00000000-0000-0000-0000-000000000000'::uuid)
+             = coalesce($2::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+         for update`,
+        [externalId, ownerId],
+      );
+      const sourceId = found.rows[0]?.id as string | undefined;
+      if (!sourceId) {
+        await client.query("rollback");
+        return { deleted: false };
+      }
+      const actorUuid = await this.actorUuidForContext(client, context);
+      const { deleted } = await this.deleteOwnedSourcesWithClient(client, [sourceId], context, actorUuid);
+      await client.query("commit");
+      return { deleted: deleted > 0 };
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Insert a source with its units and chunks on an open transaction. Without an
+   * external id, identical text from the same owner merges into the existing row
+   * (title and metadata from this write); with one, the row is always new.
+   */
+  private async insertSourceWithClient(
+    client: pg.PoolClient,
+    input: IngestInput,
+    context: GraphOperationContext | undefined,
+    actorUuid: string | null,
+    externalId: string | null,
+  ): Promise<GraphSource> {
+    const ownerId = ownerScope(context).ownerId;
+    const sourceId = randomUUID();
+    const contentSha256 = sha256(input.contentText);
+    const sourceResult = await client.query(
+      `insert into source (
+         id, kind, uri, title, content_sha256, content_text, metadata, created_by, owner_id,
+         storage_uri, mime_type, byte_size, external_id
+       )
+       values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13)
+       on conflict (kind, content_sha256, coalesce(owner_id, '00000000-0000-0000-0000-000000000000'::uuid))
+         where external_id is null
+       do update set
+         title = excluded.title,
+         metadata = excluded.metadata,
+         storage_uri = coalesce(excluded.storage_uri, source.storage_uri),
+         mime_type = coalesce(excluded.mime_type, source.mime_type),
+         byte_size = coalesce(excluded.byte_size, source.byte_size)
+       returning id, kind, title, uri, content_sha256, storage_uri, mime_type, byte_size, metadata, created_at`,
+      [
+        sourceId,
+        input.kind,
+        input.uri ?? null,
+        input.title,
+        contentSha256,
+        input.contentText,
+        JSON.stringify(input.metadata),
+        actorUuid,
+        ownerId,
+        input.storageUri ?? null,
+        input.mimeType ?? null,
+        input.byteSize ?? null,
+        externalId,
+      ],
+    );
+    const source = mapSource(sourceResult.rows[0]);
+    const units = splitTextUnits(source.id, input.contentText);
+
+    if (units.length > 0) {
+      const unitPayload = units.map((unit) => ({
+        id: unit.id,
+        source_id: unit.sourceId,
+        ordinal: unit.ordinal,
+        section_path: unit.sectionPath,
+        char_start: unit.charStart,
+        char_end: unit.charEnd,
+        text: unit.text,
+        token_count: estimateTokenCount(unit.text),
+        content_sha256: unit.contentSha256,
+      }));
+      await client.query(
+        `insert into text_unit (
+           id, source_id, ordinal, section_path, char_start, char_end, text, token_count, content_sha256, metadata, owner_id
+         )
+         select t.id, t.source_id, t.ordinal, t.section_path, t.char_start, t.char_end,
+                t.text, t.token_count, t.content_sha256, '{}'::jsonb, $2
+         from jsonb_to_recordset($1::jsonb) as t(
+           id uuid, source_id uuid, ordinal int, section_path text[], char_start int,
+           char_end int, text text, token_count int, content_sha256 text
+         )
+         on conflict (source_id, ordinal) do nothing`,
+        [JSON.stringify(unitPayload), ownerId],
+      );
+    }
+
+    // The chunks the vector index is built on, written in the same
+    // transaction as the units they cover so a source is never half-chunked.
+    // Same builder the refresh job uses to chunk older sources, so a
+    // backfilled chunk is byte-identical to a freshly ingested one.
+    const chunks = buildTextChunks(source.id, source.title, units);
+    if (chunks.length > 0) {
+      const chunkPayload = chunks.map((chunk) => ({
+        id: chunk.id,
+        source_id: chunk.sourceId,
+        ordinal: chunk.ordinal,
+        first_ordinal: chunk.firstOrdinal,
+        last_ordinal: chunk.lastOrdinal,
+        section_path: chunk.sectionPath,
+        context_prefix: chunk.contextPrefix,
+        text: chunk.text,
+        token_count: estimateTokenCount(chunkEmbeddingInput(chunk)),
+        content_sha256: chunk.contentSha256,
+      }));
+      await client.query(
+        `insert into text_chunk (
+           id, source_id, owner_id, ordinal, first_ordinal, last_ordinal,
+           section_path, context_prefix, text, token_count, content_sha256
+         )
+         select t.id, t.source_id, $2, t.ordinal, t.first_ordinal, t.last_ordinal,
+                t.section_path, t.context_prefix, t.text, t.token_count, t.content_sha256
+         from jsonb_to_recordset($1::jsonb) as t(
+           id uuid, source_id uuid, ordinal int, first_ordinal int, last_ordinal int,
+           section_path text[], context_prefix text, text text, token_count int, content_sha256 text
+         )
+         on conflict (source_id, ordinal) do nothing`,
+        [JSON.stringify(chunkPayload), ownerId],
+      );
+    }
+
+    await this.recordEvent(
+      client,
+      "ingest",
+      "source",
+      source.id,
+      { title: source.title, kind: source.kind },
+      null,
+      context,
+      actorUuid,
+    );
+    await this.enqueueRequests(client, maintenanceRequests({ lint: true, embeddings: true }, ownerScope(context)), context, actorUuid);
+    return source;
   }
 
   async sources(input: { limit?: number } = {}, context?: GraphOperationContext): Promise<Array<GraphSource & { metadata: Record<string, unknown> }>> {
@@ -4106,53 +4209,9 @@ export class PgGraphStore implements GraphStore {
         await client.query("rollback");
         return { deleted: 0, freedBytes: 0 };
       }
-
-      // Strict FK deletion order (schema has no ON DELETE CASCADE on source/text_unit):
-      // 1. annotations referencing these sources or their text units
-      await client.query(
-        `delete from annotation
-         where source_id = any($1::uuid[])
-            or text_unit_id in (select id from text_unit where source_id = any($1::uuid[]))`,
-        [targetIds],
-      );
-      // 2. detach nullable source_id references on revisions and edges
-      await client.query("update node_revision set source_id = null where source_id = any($1::uuid[])", [targetIds]);
-      await client.query("update edge set source_id = null where source_id = any($1::uuid[])", [targetIds]);
-      // 3. delete text_chunk rows (trigger text_chunk_forget_embedding removes chunk vectors)
-      await client.query("delete from text_chunk where source_id = any($1::uuid[])", [targetIds]);
-      // 4. clear self-referencing parent_text_unit_id and delete text_unit rows (trigger removes unit vectors)
-      await client.query("update text_unit set parent_text_unit_id = null where source_id = any($1::uuid[])", [targetIds]);
-      await client.query("delete from text_unit where source_id = any($1::uuid[])", [targetIds]);
-      // 5. remove any polymorphic source-level embeddings
-      await client.query("delete from embedding where owner_table = 'source' and owner_id = any($1::uuid[])", [targetIds]);
-      // 6. delete the source rows themselves and sum freed bytes
-      const deleted = await client.query(
-        `delete from source
-         where id = any($1::uuid[]) and ($2 or owner_id = $3)
-         returning id, octet_length(coalesce(content_text, ''))::bigint as bytes`,
-        [targetIds, !scope.scoped, scope.ownerId],
-      );
-
-      let freedBytes = 0;
-      const titleById = new Map(owned.rows.map((row) => [String(row.id), String(row.title)]));
-      for (const row of deleted.rows) {
-        const id = String(row.id);
-        const bytes = Number(row.bytes ?? 0);
-        freedBytes += bytes;
-        await this.recordEvent(
-          client,
-          "delete_source",
-          "source",
-          id,
-          { title: titleById.get(id) ?? null, freedBytes: bytes },
-          null,
-          context,
-          actorUuid,
-        );
-      }
-      await this.enqueueRequests(client, maintenanceRequests({ lint: true }, ownerScope(context)), context, actorUuid);
+      const result = await this.deleteOwnedSourcesWithClient(client, targetIds, context, actorUuid);
       await client.query("commit");
-      return { deleted: deleted.rows.length, freedBytes };
+      return result;
     } catch (error) {
       await client.query("rollback");
       throw error;
@@ -5186,6 +5245,67 @@ export class PgGraphStore implements GraphStore {
       resolvedActorUuid,
     );
     return annotation;
+  }
+
+  /**
+   * Delete sources (already locked and owned by the caller) with everything that
+   * points at them, on an open transaction. Order matters: the schema has no
+   * ON DELETE CASCADE on source or text_unit.
+   */
+  private async deleteOwnedSourcesWithClient(
+    client: pg.PoolClient,
+    targetIds: string[],
+    context: GraphOperationContext | undefined,
+    actorUuid: string | null,
+  ): Promise<DeleteSourcesResult> {
+    const scope = ownerScope(context);
+    const titles = await client.query("select id, title from source where id = any($1::uuid[])", [targetIds]);
+
+    // Strict FK deletion order (schema has no ON DELETE CASCADE on source/text_unit):
+    // 1. annotations referencing these sources or their text units
+    await client.query(
+      `delete from annotation
+       where source_id = any($1::uuid[])
+          or text_unit_id in (select id from text_unit where source_id = any($1::uuid[]))`,
+      [targetIds],
+    );
+    // 2. detach nullable source_id references on revisions and edges
+    await client.query("update node_revision set source_id = null where source_id = any($1::uuid[])", [targetIds]);
+    await client.query("update edge set source_id = null where source_id = any($1::uuid[])", [targetIds]);
+    // 3. delete text_chunk rows (trigger text_chunk_forget_embedding removes chunk vectors)
+    await client.query("delete from text_chunk where source_id = any($1::uuid[])", [targetIds]);
+    // 4. clear self-referencing parent_text_unit_id and delete text_unit rows (trigger removes unit vectors)
+    await client.query("update text_unit set parent_text_unit_id = null where source_id = any($1::uuid[])", [targetIds]);
+    await client.query("delete from text_unit where source_id = any($1::uuid[])", [targetIds]);
+    // 5. remove any polymorphic source-level embeddings
+    await client.query("delete from embedding where owner_table = 'source' and owner_id = any($1::uuid[])", [targetIds]);
+    // 6. delete the source rows themselves and sum freed bytes
+    const deleted = await client.query(
+      `delete from source
+       where id = any($1::uuid[]) and ($2 or owner_id = $3)
+       returning id, octet_length(coalesce(content_text, ''))::bigint as bytes`,
+      [targetIds, !scope.scoped, scope.ownerId],
+    );
+
+    let freedBytes = 0;
+    const titleById = new Map(titles.rows.map((row) => [String(row.id), String(row.title)]));
+    for (const row of deleted.rows) {
+      const id = String(row.id);
+      const bytes = Number(row.bytes ?? 0);
+      freedBytes += bytes;
+      await this.recordEvent(
+        client,
+        "delete_source",
+        "source",
+        id,
+        { title: titleById.get(id) ?? null, freedBytes: bytes },
+        null,
+        context,
+        actorUuid,
+      );
+    }
+    await this.enqueueRequests(client, maintenanceRequests({ lint: true }, ownerScope(context)), context, actorUuid);
+    return { deleted: deleted.rows.length, freedBytes };
   }
 
   private async actorUuidForContext(

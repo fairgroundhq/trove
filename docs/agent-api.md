@@ -17,6 +17,7 @@ Trove exposes a clean HTTP JSON API alongside MCP — both share the same graph 
 | `GET /health` | Public | Liveness check (`{ ok: true }`) |
 | `GET /ready` | Public | Store readiness check (`{ ok, service, store }`) |
 | `GET /v1/config` | Public | Uncached (`Cache-Control: no-store`) runtime frontend config so a single Docker image configures itself from env vars without rebuilding: `{ clerkPublishableKey, billingEnabled, posthogToken, allowOrgCreation, selfHosted }` |
+| `GET /v1/openapi.json` | Public | OpenAPI 3.1 spec for the source and read routes, with every error code. `info.version` is the contract version; a breaking change bumps its major |
 | `GET /v1/tools` | `graph:read` | Machine-readable tool catalog (shared with MCP) |
 | `GET /v1/me` | Authenticated | Current caller identity, active tenant/space, scopes, and impersonation status |
 | `PUT /v1/me/communications` | Authenticated | Update digest / email communication preferences |
@@ -69,6 +70,26 @@ Stores raw text (meeting transcript, doc, email, log paste) as an immutable Laye
 
 - **Key fields:** `kind`, `title`, `contentText`, optional `uri`, `metadata` (JSON object), `space` (`"mine"` | `"team"`), `idempotencyKey`.
 - **Returns:** `{ source, textUnits }`. Raw sources are evidence — follow up with `POST /v1/remember` to save distilled, recallable notes citing those spans.
+- **Identical text merges:** two ingests with the same `kind` and text from one owner are one source, and the later call's title and metadata win. To keep sources apart, or to replace and delete them later, use your own id (below).
+
+#### `PUT /v1/sources/{externalId}` and `DELETE /v1/sources/{externalId}` — Sources Under Your Own Id (`graph:write:ingest`)
+
+For a system that mirrors its own files into Trove. `externalId` is your id for the source, unique per graph: 1–200 letters, digits, `.`, `_`, `:`, `@` or `-` (for example `asset:2902f942`).
+
+- **`PUT`** takes the `POST /v1/ingest` body. It creates the source (`201`), or replaces the one under that id (`200`): its old text, units and chunks are removed in the same transaction. Sending the same text again only updates `title`, `uri` and `metadata`. It never merges with another source that has the same text.
+- **Returns:** `{ source, textUnits, externalId, outcome }`, where `outcome` is `"created"`, `"replaced"` or `"unchanged"`.
+- **`PUT /v1/sources/{externalId}/file`** takes the `POST /v1/sources/upload` form and does the same with the extracted text.
+- **`DELETE`** removes the source and everything under it, and returns `200 { deleted: true }`. Deleting an id that holds nothing returns `{ deleted: false }`, not an error. Pass `?space=team` for a source written to the team space.
+- **`Idempotency-Key` header** (up to 128 characters) on these routes and on `POST /v1/sources/upload`. A repeat with the same request returns the first answer, with `Idempotent-Replayed: true`. The same key with a different request is `409 idempotency_conflict`. Only successful answers are kept.
+
+```bash
+curl -fsS -X PUT "https://trove.acme.com/v1/sources/asset:2902f942" \
+  -H "Authorization: Bearer <graph:admin token>" \
+  -H "X-Trove-Space: mission-control/<tenant id>" \
+  -H "Idempotency-Key: asset:2902f942:job-41" \
+  -H "Content-Type: application/json" \
+  -d '{"kind":"file","title":"Price list.xlsx","contentText":"…","metadata":{"campaigns":["c-9"]}}'
+```
 
 #### `POST /v1/sources/upload` — Direct Document & Media Upload (No R2 Required) (`graph:write`)
 
@@ -249,6 +270,7 @@ Pass `metadata` to `POST /v1/recall`, `POST /v1/search`, `POST /v1/grep`, or `PO
 - **Containment semantics (`@>`):** Every key/value in your filter must exist inside the target metadata (nested objects and array elements are supported).
 - **Node + Source matching:** A memory node matches if **either** its own `node.metadata` matches **or** any linked source's `source.metadata` matches.
 - **No neighbor or evidence leakage:** On `recall`, `metadata` also filters expanded neighbors when `depth > 0` and filters attached `evidence[]` spans so non-matching sources never leak into the context pack.
+- **Any of several values:** `{ "campaigns": { "anyOf": ["all", "c-9"] } }` matches a value equal to, or an array holding, any listed item. It takes up to 50 values, and one filter may combine up to 200 alternatives. Any other operator, such as `$in`, is a `400 invalid_input`, never an empty result.
 
 ```json
 // POST /v1/recall

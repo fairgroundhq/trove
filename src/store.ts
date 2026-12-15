@@ -87,6 +87,7 @@ import {
   sha256,
   type CleanupCandidatesResult,
   type DeleteSourcesResult,
+  type UpsertSourceResult,
   type GraphEvent,
   type GraphEventFeed,
   type GraphEventStats,
@@ -180,6 +181,8 @@ export class InMemoryGraphStore implements GraphStore {
   private sourceRows = new Map<string, GraphSource & { contentText: string; metadata: Record<string, unknown> }>();
   /** Owner scope is internal metadata, mirroring owner_id columns in Postgres. */
   private sourceOwnerIds = new Map<string, string | null>();
+  /** sourceId → the caller's own id, for sources written through upsertSource. */
+  private sourceExternalIds = new Map<string, string>();
   private textUnits = new Map<string, TextUnit>();
   /**
    * The chunk grain the pg driver keeps in `text_chunk` (migration 020) and
@@ -281,17 +284,62 @@ export class InMemoryGraphStore implements GraphStore {
   }
 
   ingest(input: IngestInput, context?: GraphOperationContext): { source: GraphSource; textUnits: TextUnit[] } {
+    return this.insertSource(input, context, null);
+  }
+
+  upsertSource(externalId: string, input: IngestInput, context?: GraphOperationContext): UpsertSourceResult {
+    const ownerId = ownerScope(context).ownerId;
+    const existingId = [...this.sourceExternalIds].find(
+      ([sourceId, id]) => id === externalId && (this.sourceOwnerIds.get(sourceId) ?? null) === ownerId,
+    )?.[0];
+    const existing = existingId ? this.sourceRows.get(existingId) : undefined;
+    if (existing && existing.kind === input.kind && existing.contentSha256 === sha256(input.contentText)) {
+      existing.title = input.title;
+      existing.uri = input.uri ?? null;
+      existing.metadata = input.metadata ?? {};
+      if (input.storageUri !== undefined) existing.storageUri = input.storageUri;
+      if (input.mimeType !== undefined) existing.mimeType = input.mimeType;
+      if (input.byteSize !== undefined) existing.byteSize = input.byteSize;
+      const { contentText: _contentText, ...publicSource } = existing;
+      const textUnits = [...this.textUnits.values()]
+        .filter((unit) => unit.sourceId === existing.id)
+        .sort((left, right) => left.ordinal - right.ordinal);
+      return { source: { ...publicSource, metadata: { ...publicSource.metadata } }, textUnits, externalId, outcome: "unchanged" };
+    }
+    if (existingId) this.deleteSources([existingId], context);
+    const created = this.insertSource(input, context, externalId);
+    return { ...created, externalId, outcome: existingId ? "replaced" : "created" };
+  }
+
+  deleteSourceByExternalId(externalId: string, context?: GraphOperationContext): { deleted: boolean } {
+    const ownerId = ownerScope(context).ownerId;
+    const sourceId = [...this.sourceExternalIds].find(
+      ([id, external]) => external === externalId && (this.sourceOwnerIds.get(id) ?? null) === ownerId,
+    )?.[0];
+    if (!sourceId) return { deleted: false };
+    return { deleted: this.deleteSources([sourceId], context).deleted > 0 };
+  }
+
+  private insertSource(
+    input: IngestInput,
+    context: GraphOperationContext | undefined,
+    externalId: string | null,
+  ): { source: GraphSource; textUnits: TextUnit[] } {
     const now = new Date().toISOString();
     const contentSha256 = sha256(input.contentText);
     const ownerId = ownerScope(context).ownerId;
 
-    // Mirror Postgres upsert semantics: identical content within the same owner is one source row.
-    const existing = [...this.sourceRows.values()].find(
-      (row) =>
-        row.kind === input.kind
-        && row.contentSha256 === contentSha256
-        && (this.sourceOwnerIds.get(row.id) ?? null) === ownerId,
-    );
+    // Mirror Postgres upsert semantics: identical content within the same owner is
+    // one source row, unless the source carries its own id (upsertSource).
+    const existing = externalId === null
+      ? [...this.sourceRows.values()].find(
+          (row) =>
+            row.kind === input.kind
+            && row.contentSha256 === contentSha256
+            && !this.sourceExternalIds.has(row.id)
+            && (this.sourceOwnerIds.get(row.id) ?? null) === ownerId,
+        )
+      : undefined;
     if (existing) {
       existing.title = input.title;
       existing.metadata = input.metadata ?? existing.metadata;
@@ -324,6 +372,7 @@ export class InMemoryGraphStore implements GraphStore {
 
     this.sourceRows.set(source.id, source);
     this.sourceOwnerIds.set(source.id, ownerScope(context).ownerId);
+    if (externalId !== null) this.sourceExternalIds.set(source.id, externalId);
     for (const unit of units) {
       this.textUnits.set(unit.id, unit);
     }
@@ -2369,6 +2418,7 @@ export class InMemoryGraphStore implements GraphStore {
       }
       this.sourceRows.delete(sourceId);
       this.sourceOwnerIds.delete(sourceId);
+      this.sourceExternalIds.delete(sourceId);
       this.recordEvent("delete_source", sourceId, context);
       deleted += 1;
       freedBytes += bytes;
@@ -2454,6 +2504,7 @@ export class InMemoryGraphStore implements GraphStore {
     for (const sourceId of removedSourceIds) {
       this.sourceRows.delete(sourceId);
       this.sourceOwnerIds.delete(sourceId);
+      this.sourceExternalIds.delete(sourceId);
     }
 
     for (const [viewId, view] of this.graphViews) {
