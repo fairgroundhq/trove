@@ -11,6 +11,7 @@ import {
   grepInputSchema,
   ingestInputSchema,
   readSourceInputSchema,
+  listSourcesInputSchema,
   recallInputSchema,
   searchInputSchema,
   upsertSourceInputSchema,
@@ -232,6 +233,41 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           description: `${metadataFilterDescription} Scope graph:read.`,
           requestBody: body(grepInputSchema),
           responses: { "200": ok("{ matches, truncated }"), ...errors(400, 401, 403, 404, 429) },
+        },
+      },
+      "/v1/sources/list": {
+        post: {
+          summary: "List every source in the graph, newest first, a page at a time",
+          description: "Each source appears once, without its text, with the caller's id for it (externalId) and how many text units it holds. Takes the same metadata filter as search and grep. Read a source's text with POST /v1/source.",
+          requestBody: body(listSourcesInputSchema),
+          responses: {
+            "200": ok("{ sources, total, nextOffset }", {
+              type: "object",
+              required: ["sources", "total", "nextOffset"],
+              properties: {
+                sources: {
+                  type: "array",
+                  items: {
+                    allOf: [
+                      { $ref: "#/components/schemas/Source" },
+                      {
+                        type: "object",
+                        properties: {
+                          externalId: { type: ["string", "null"] },
+                          textUnitCount: { type: "integer" },
+                          mimeType: { type: "string" },
+                          byteSize: { type: "integer" },
+                        },
+                      },
+                    ],
+                  },
+                },
+                total: { type: "integer", description: "How many sources match in all, across every page." },
+                nextOffset: { type: ["integer", "null"], description: "The offset of the next page, or null on the last one." },
+              },
+            }),
+            ...errors(400, 401, 403),
+          },
         },
       },
       "/v1/source": {

@@ -45,6 +45,7 @@ import type {
   GraphSource,
   GraphView,
   GrepInput,
+  ListSourcesInput,
   IngestInput,
   InvalidateEdgeInput,
   LinkInput,
@@ -87,6 +88,7 @@ import {
   sha256,
   type CleanupCandidatesResult,
   type DeleteSourcesResult,
+  type ListSourcesResult,
   type UpsertSourceResult,
   type GraphEvent,
   type GraphEventFeed,
@@ -396,6 +398,25 @@ export class InMemoryGraphStore implements GraphStore {
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
       .slice(0, input.limit ?? 1000)
       .map(({ contentText: _contentText, ...row }) => row);
+  }
+
+  listSources(input: ListSourcesInput, context?: GraphOperationContext): ListSourcesResult {
+    const limit = input.limit ?? 100;
+    const offset = input.offset ?? 0;
+    const matching = [...this.sourceRows.values()]
+      .filter((row) =>
+        this.isReadableOwner(this.sourceOwnerIds.get(row.id), context) && matchesMetadataFilter(row.metadata, input.metadata))
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id));
+    const unitCounts = new Map<string, number>();
+    for (const unit of this.textUnits.values()) unitCounts.set(unit.sourceId, (unitCounts.get(unit.sourceId) ?? 0) + 1);
+    const sources = matching.slice(offset, offset + limit).map(({ contentText: _contentText, ...row }) => ({
+      ...row,
+      metadata: { ...row.metadata },
+      externalId: this.sourceExternalIds.get(row.id) ?? null,
+      textUnitCount: unitCounts.get(row.id) ?? 0,
+    }));
+    const next = offset + sources.length;
+    return { sources, total: matching.length, nextOffset: next < matching.length ? next : null };
   }
 
   readSource(

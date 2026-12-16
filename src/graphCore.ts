@@ -18,6 +18,7 @@ import type {
   GrepInput,
   IngestInput,
   InvalidateEdgeInput,
+  ListSourcesInput,
   LinkInput,
   ListJobsInput,
   ListViewsInput,
@@ -241,6 +242,20 @@ export type SourceSummary = GraphSourceSummary;
 
 export type GraphSourceOverview = GraphSource & {
   metadata: Record<string, unknown>;
+};
+
+/** One source as POST /v1/sources/list shows it: no text, with the caller's id for it and how many text units it holds. */
+export type ListedSource = GraphSourceOverview & {
+  externalId: string | null;
+  textUnitCount: number;
+};
+
+export type ListSourcesResult = {
+  sources: ListedSource[];
+  /** How many sources match in all, across every page. */
+  total: number;
+  /** The offset of the next page, or null on the last one. */
+  nextOffset: number | null;
 };
 
 export type GraphSourceDocument = GraphSource & {
@@ -624,6 +639,8 @@ export type GraphStore = {
   ingest(input: IngestInput, context?: GraphOperationContext): MaybePromise<{ source: GraphSource; textUnits: TextUnit[] }>;
   sources(input?: { limit?: number }, context?: GraphOperationContext): MaybePromise<GraphSourceOverview[]>;
   readSource(input: { sourceId: string }, context?: GraphOperationContext): MaybePromise<GraphSourceDocument | null>;
+  /** Every source the caller may read, newest first, a page at a time; `sources` lists only the caller's own, so a read-only key sees none there. */
+  listSources(input: ListSourcesInput, context?: GraphOperationContext): MaybePromise<ListSourcesResult>;
   /** Batch-load source provenance summaries by source ID (deduped, owner-scoped). */
   readSourcesByIds(ids: string[], context?: GraphOperationContext): Promise<Record<string, SourceSummary>>;
   readDocument(input: { uri: string }, context?: GraphOperationContext): MaybePromise<GraphDocument | null>;

@@ -29,6 +29,7 @@ import {
   readViewInputSchema,
   readDocumentInputSchema,
   readSourceInputSchema,
+  listSourcesInputSchema,
   runJobInputSchema,
   updateInputSchema,
   upsertSourceInputSchema,
@@ -1128,6 +1129,13 @@ app.post("/v1/source", async (context) => {
   const source = await store.readSource(input, operationContextFromAuth(auth));
   if (!source) return context.json({ error: "Source not found" }, 404);
   return context.json({ source });
+});
+
+app.post("/v1/sources/list", async (context) => {
+  const auth = await authorizeRequest(context.req.raw.headers, ["graph:read"]);
+  if (auth instanceof Response) return auth;
+  const input = await parseJsonOrThrow(context.req.json(), listSourcesInputSchema);
+  return context.json(await store.listSources(input, operationContextFromAuth(auth)));
 });
 
 const MAX_DIRECT_UPLOAD_BYTES = 15 * MB;

@@ -218,6 +218,13 @@ export const readSourceInputSchema = z.object({
   sourceId: z.string().uuid(),
 });
 
+/** POST /v1/sources/list: every source in the graph, newest first, a page at a time, without its text. */
+export const listSourcesInputSchema = z.object({
+  metadata: metadataFilterSchema.optional(),
+  limit: z.number().int().min(1).max(200).default(100),
+  offset: z.number().int().min(0).default(0),
+});
+
 export const readDocumentInputSchema = z.object({
   uri: z.string().min(1),
 });
@@ -582,6 +589,7 @@ export type ListJobsInput = z.infer<typeof listJobsInputSchema>;
 export type RunJobInput = z.infer<typeof runJobInputSchema>;
 export type EventFeedInput = z.infer<typeof eventFeedInputSchema>;
 export type GrepInput = z.input<typeof grepInputSchema>;
+export type ListSourcesInput = z.input<typeof listSourcesInputSchema>;
 export type QuoteEvidenceRef = z.input<typeof quoteEvidenceRefSchema>;
 export type RememberInput = z.input<typeof rememberInputSchema>;
 export type ForgetInput = z.infer<typeof forgetInputSchema>;

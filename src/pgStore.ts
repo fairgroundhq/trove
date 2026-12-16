@@ -14,6 +14,7 @@ import type {
   GraphSource,
   GraphView,
   GrepInput,
+  ListSourcesInput,
   IngestInput,
   InvalidateEdgeInput,
   LinkInput,
@@ -63,6 +64,7 @@ import {
   UnknownEvidenceReferenceError,
   type CleanupCandidatesResult,
   type DeleteSourcesResult,
+  type ListSourcesResult,
   type ReconcileFlag,
   type ReconcileFlagCode,
   type GraphEvent,
@@ -1102,6 +1104,37 @@ export class PgGraphStore implements GraphStore {
       [input.limit ?? 1000, !scope.scoped, scope.ownerId],
     );
     return result.rows.map((row) => ({ ...mapSource(row), metadata: asRecord(row.metadata) }));
+  }
+
+  async listSources(input: ListSourcesInput, context?: GraphOperationContext): Promise<ListSourcesResult> {
+    const owner = ownerScope(context);
+    const limit = input.limit ?? 100;
+    const offset = input.offset ?? 0;
+    const metadataJson = activeMetadataFilter(input.metadata);
+    const params: unknown[] = [!owner.scoped, owner.readOwnerIds, ...(metadataJson === null ? [] : [metadataJson])];
+    const where = `($1 or s.owner_id = any($2::uuid[]))${metadataJson === null ? "" : ` and ${metadataMatchSql("s.metadata", "$3")}`}`;
+    const [page, count] = await Promise.all([
+      this.pool.query(
+        `select s.id, s.kind, s.title, s.uri, s.content_sha256, s.storage_uri, s.mime_type, s.byte_size, s.metadata,
+                s.external_id, s.created_at,
+                (select count(*) from text_unit tu where tu.source_id = s.id)::int as text_unit_count
+         from source s
+         where ${where}
+         order by s.created_at desc, s.id
+         limit $${params.length + 1} offset $${params.length + 2}`,
+        [...params, limit, offset],
+      ),
+      this.pool.query(`select count(*)::int as total from source s where ${where}`, params),
+    ]);
+    const total = Number(count.rows[0]?.total ?? 0);
+    const sources = page.rows.map((row) => ({
+      ...mapSource(row),
+      metadata: asRecord(row.metadata),
+      externalId: row.external_id == null ? null : String(row.external_id),
+      textUnitCount: Number(row.text_unit_count),
+    }));
+    const next = offset + sources.length;
+    return { sources, total, nextOffset: next < total ? next : null };
   }
 
   async readSource(input: { sourceId: string }, context?: GraphOperationContext): Promise<(GraphSource & { metadata: Record<string, unknown>; contentText: string }) | null> {
