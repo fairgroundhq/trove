@@ -198,10 +198,12 @@ Best for **exact strings, ticket IDs, error codes, ports, or flags** (regex with
 
 ### `POST /v1/sources/list` (`graph:read`)
 
-Lists **every source in the graph once**, newest first, a page at a time, without its text. Use it to see what a graph holds; `grep` with pattern `.` returns text units, capped at 100, so a graph with many units lists only its newest sources that way.
+Lists **every source in the graph**, oldest first, a page at a time, without its text. Use it to see what a graph holds; `grep` with pattern `.` returns text units, capped at 100, so a graph with many units lists only its newest sources that way.
 
-- **Input:** `{ metadata?, limit?: 1–200 (default 100), offset?: number (default 0) }`
-- **Output:** `{ sources: [{ id, kind, title, uri, metadata, createdAt, mimeType?, byteSize?, externalId, textUnitCount }], total, nextOffset }`. `total` counts every match; `nextOffset` is null on the last page. Read a source's text with `POST /v1/source`.
+- **Input:** `{ metadata?, limit?: 1–200 (default 100), cursor? }`. Leave `cursor` out for the first page, then pass the previous page's `nextCursor`.
+- **Output:** `{ sources: [{ id, kind, title, uri, metadata, createdAt, mimeType?, byteSize?, externalId, textUnitCount }], nextCursor }`. `nextCursor` is null on the last page. Read a source's text with `POST /v1/source`.
+- **While you page:** a source added or replaced appears at the end, so you still reach it. Replacing a source (`PUT /v1/sources/{externalId}`) gives it a **new `id`**, so one you already listed can appear again under its new id: key what you collect on `externalId` and keep the last. A source deleted after you listed it stays in what you collected; list again to drop it.
+- **Admin tokens** must name the graph with `X-Trove-Space` (`400 space_required` otherwise); a pinned key lists its own graph.
 
 ### `POST /v1/read` (`graph:read`)
 

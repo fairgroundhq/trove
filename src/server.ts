@@ -52,6 +52,7 @@ import {
   applySpaceTargeting,
   assertStrictProductionConfig,
   authErrorBody,
+  isAdminCaller,
   listServiceTokenSummaries,
   operationContextFromAuth,
   requireAuthFromHeaders,
@@ -76,6 +77,7 @@ import {
 } from "./oauthMetadata.js";
 import { createGraphStore } from "./createStore.js";
 import {
+  decodeSourceCursor,
   ownerScope,
   type GraphEvent,
   type GraphOperationContext,
@@ -1134,8 +1136,18 @@ app.post("/v1/source", async (context) => {
 app.post("/v1/sources/list", async (context) => {
   const auth = await authorizeRequest(context.req.raw.headers, ["graph:read"]);
   if (auth instanceof Response) return auth;
+  // An admin token reads every graph unless it names one: listing them all is never what a caller means.
+  if (isAdminCaller(auth) && !auth.superuser && !auth.spaceSlug) {
+    return context.json({ error: "space_required", message: "Name the graph to list with X-Trove-Space." }, 400);
+  }
   const input = await parseJsonOrThrow(context.req.json(), listSourcesInputSchema);
-  return context.json(await store.listSources(input, operationContextFromAuth(auth)));
+  const after = input.cursor === undefined ? null : decodeSourceCursor(input.cursor);
+  if (input.cursor !== undefined && !after) {
+    return context.json({ error: "invalid_input", message: "cursor is not one a previous page returned." }, 400);
+  }
+  return context.json(
+    await store.listSources({ metadata: input.metadata, limit: input.limit, after }, operationContextFromAuth(auth)),
+  );
 });
 
 const MAX_DIRECT_UPLOAD_BYTES = 15 * MB;

@@ -14,7 +14,6 @@ import type {
   GraphSource,
   GraphView,
   GrepInput,
-  ListSourcesInput,
   IngestInput,
   InvalidateEdgeInput,
   LinkInput,
@@ -64,7 +63,9 @@ import {
   UnknownEvidenceReferenceError,
   type CleanupCandidatesResult,
   type DeleteSourcesResult,
+  type ListSourcesQuery,
   type ListSourcesResult,
+  encodeSourceCursor,
   type ReconcileFlag,
   type ReconcileFlagCode,
   type GraphEvent,
@@ -1106,35 +1107,53 @@ export class PgGraphStore implements GraphStore {
     return result.rows.map((row) => ({ ...mapSource(row), metadata: asRecord(row.metadata) }));
   }
 
-  async listSources(input: ListSourcesInput, context?: GraphOperationContext): Promise<ListSourcesResult> {
+  async listSources(input: ListSourcesQuery, context?: GraphOperationContext): Promise<ListSourcesResult> {
     const owner = ownerScope(context);
-    const limit = input.limit ?? 100;
-    const offset = input.offset ?? 0;
     const metadataJson = activeMetadataFilter(input.metadata);
-    const params: unknown[] = [!owner.scoped, owner.readOwnerIds, ...(metadataJson === null ? [] : [metadataJson])];
-    const where = `($1 or s.owner_id = any($2::uuid[]))${metadataJson === null ? "" : ` and ${metadataMatchSql("s.metadata", "$3")}`}`;
-    const [page, count] = await Promise.all([
-      this.pool.query(
-        `select s.id, s.kind, s.title, s.uri, s.content_sha256, s.storage_uri, s.mime_type, s.byte_size, s.metadata,
-                s.external_id, s.created_at,
-                (select count(*) from text_unit tu where tu.source_id = s.id)::int as text_unit_count
+    const params: unknown[] = [];
+    const where: string[] = [];
+    if (owner.scoped) {
+      params.push(owner.readOwnerIds);
+      where.push(`s.owner_id = any($${params.length}::uuid[])`);
+    }
+    if (metadataJson !== null) {
+      params.push(metadataJson);
+      where.push(metadataMatchSql("s.metadata", `$${params.length}`));
+    }
+    if (input.after) {
+      params.push(input.after.at, input.after.id);
+      where.push(`(s.created_at, s.id) > ($${params.length - 1}::timestamptz, $${params.length}::uuid)`);
+    }
+    params.push(input.limit + 1);
+    // Count text units only for the page, after the limit; created_text is the exact
+    // timestamp, so a cursor never falls between two sources created in the same millisecond.
+    const result = await this.pool.query(
+      `with page as (
+         select s.id, s.kind, s.title, s.uri, s.content_sha256, s.storage_uri, s.mime_type, s.byte_size, s.metadata,
+                s.external_id, s.created_at, s.created_at::text as created_text
          from source s
-         where ${where}
-         order by s.created_at desc, s.id
-         limit $${params.length + 1} offset $${params.length + 2}`,
-        [...params, limit, offset],
-      ),
-      this.pool.query(`select count(*)::int as total from source s where ${where}`, params),
-    ]);
-    const total = Number(count.rows[0]?.total ?? 0);
-    const sources = page.rows.map((row) => ({
-      ...mapSource(row),
-      metadata: asRecord(row.metadata),
-      externalId: row.external_id == null ? null : String(row.external_id),
-      textUnitCount: Number(row.text_unit_count),
-    }));
-    const next = offset + sources.length;
-    return { sources, total, nextOffset: next < total ? next : null };
+         ${where.length > 0 ? `where ${where.join(" and ")}` : ""}
+         order by s.created_at, s.id
+         limit $${params.length}
+       )
+       select page.*, (select count(*) from text_unit tu where tu.source_id = page.id)::int as text_unit_count
+       from page
+       order by page.created_at, page.id`,
+      params,
+    );
+    const rows = result.rows.slice(0, input.limit);
+    const last = rows.at(-1);
+    return {
+      sources: rows.map((row) => ({
+        ...mapSource(row),
+        metadata: asRecord(row.metadata),
+        externalId: row.external_id == null ? null : String(row.external_id),
+        textUnitCount: Number(row.text_unit_count),
+      })),
+      nextCursor: last && result.rows.length > input.limit
+        ? encodeSourceCursor({ at: String(last.created_text), id: String(last.id) })
+        : null,
+    };
   }
 
   async readSource(input: { sourceId: string }, context?: GraphOperationContext): Promise<(GraphSource & { metadata: Record<string, unknown>; contentText: string }) | null> {

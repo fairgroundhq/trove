@@ -18,7 +18,6 @@ import type {
   GrepInput,
   IngestInput,
   InvalidateEdgeInput,
-  ListSourcesInput,
   LinkInput,
   ListJobsInput,
   ListViewsInput,
@@ -250,13 +249,42 @@ export type ListedSource = GraphSourceOverview & {
   textUnitCount: number;
 };
 
+/**
+ * Where a page of POST /v1/sources/list ends: the last source's place in the
+ * store's order and its id. Sources are listed oldest first (Postgres by exact
+ * creation time, the memory store by insertion), so one added or replaced
+ * while a caller pages lands after every cursor already handed out, and the
+ * caller still reaches it.
+ */
+export type SourceCursor = { at: string; id: string };
+
+export type ListSourcesQuery = {
+  metadata?: Record<string, unknown> | undefined;
+  limit: number;
+  after: SourceCursor | null;
+};
+
 export type ListSourcesResult = {
   sources: ListedSource[];
-  /** How many sources match in all, across every page. */
-  total: number;
-  /** The offset of the next page, or null on the last one. */
-  nextOffset: number | null;
+  /** Pass back as `cursor` for the next page; null on the last one. */
+  nextCursor: string | null;
 };
+
+export function encodeSourceCursor(cursor: SourceCursor): string {
+  return Buffer.from(JSON.stringify([cursor.at, cursor.id]), "utf8").toString("base64url");
+}
+
+/** The cursor a caller sent back, or null when it is not one Trove handed out. */
+export function decodeSourceCursor(raw: string): SourceCursor | null {
+  try {
+    const value: unknown = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (!Array.isArray(value) || value.length !== 2) return null;
+    const [at, id] = value;
+    return typeof at === "string" && typeof id === "string" && at && id ? { at, id } : null;
+  } catch {
+    return null;
+  }
+}
 
 export type GraphSourceDocument = GraphSource & {
   metadata: Record<string, unknown>;
@@ -639,8 +667,8 @@ export type GraphStore = {
   ingest(input: IngestInput, context?: GraphOperationContext): MaybePromise<{ source: GraphSource; textUnits: TextUnit[] }>;
   sources(input?: { limit?: number }, context?: GraphOperationContext): MaybePromise<GraphSourceOverview[]>;
   readSource(input: { sourceId: string }, context?: GraphOperationContext): MaybePromise<GraphSourceDocument | null>;
-  /** Every source the caller may read, newest first, a page at a time; `sources` lists only the caller's own, so a read-only key sees none there. */
-  listSources(input: ListSourcesInput, context?: GraphOperationContext): MaybePromise<ListSourcesResult>;
+  /** Every source the caller may read, oldest first, a page at a time; `sources` lists only the caller's own, so a read-only key sees none there. */
+  listSources(input: ListSourcesQuery, context?: GraphOperationContext): MaybePromise<ListSourcesResult>;
   /** Batch-load source provenance summaries by source ID (deduped, owner-scoped). */
   readSourcesByIds(ids: string[], context?: GraphOperationContext): Promise<Record<string, SourceSummary>>;
   readDocument(input: { uri: string }, context?: GraphOperationContext): MaybePromise<GraphDocument | null>;

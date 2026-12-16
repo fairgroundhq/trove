@@ -29,7 +29,7 @@ export const ERROR_CODES: Record<string, string> = {
   space_not_found: "X-Trove-Space names a graph that doesn't exist.",
   space_forbidden: "The caller may not use that graph (a pinned key aimed at another graph, or a non-admin).",
   space_suspended: "The graph or its org is suspended.",
-  space_required: "A team is active, so the write must name `space`.",
+  space_required: "A team is active, so the write must name `space`; or an admin token listing sources named no graph with X-Trove-Space.",
   invalid_header_combination: "X-Trove-Impersonate can't be combined with X-Trove-Space or X-Trove-Org.",
   secret_in_write: "The text looks like it contains a credential; nothing was saved.",
   credential_in_team_write: "The team-space text looks like it contains a credential; nothing was saved.",
@@ -237,13 +237,13 @@ export function buildOpenApiDocument(): Record<string, unknown> {
       },
       "/v1/sources/list": {
         post: {
-          summary: "List every source in the graph, newest first, a page at a time",
-          description: "Each source appears once, without its text, with the caller's id for it (externalId) and how many text units it holds. Takes the same metadata filter as search and grep. Read a source's text with POST /v1/source.",
+          summary: "List every source in the graph, oldest first, a page at a time",
+          description: "Each source appears without its text, with the caller's id for it (externalId) and how many text units it holds. Pass the previous page's nextCursor as cursor. A source added or replaced while you page appears at the end; a replaced source gets a new id, so key what you collect on externalId. Takes the same metadata filter as search and grep. An admin token must name the graph with X-Trove-Space. Read a source's text with POST /v1/source.",
           requestBody: body(listSourcesInputSchema),
           responses: {
-            "200": ok("{ sources, total, nextOffset }", {
+            "200": ok("{ sources, nextCursor }", {
               type: "object",
-              required: ["sources", "total", "nextOffset"],
+              required: ["sources", "nextCursor"],
               properties: {
                 sources: {
                   type: "array",
@@ -262,8 +262,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
                     ],
                   },
                 },
-                total: { type: "integer", description: "How many sources match in all, across every page." },
-                nextOffset: { type: ["integer", "null"], description: "The offset of the next page, or null on the last one." },
+                nextCursor: { type: ["string", "null"], description: "Pass back as cursor for the next page; null on the last one." },
               },
             }),
             ...errors(400, 401, 403),

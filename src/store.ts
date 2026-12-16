@@ -45,7 +45,6 @@ import type {
   GraphSource,
   GraphView,
   GrepInput,
-  ListSourcesInput,
   IngestInput,
   InvalidateEdgeInput,
   LinkInput,
@@ -88,7 +87,9 @@ import {
   sha256,
   type CleanupCandidatesResult,
   type DeleteSourcesResult,
+  type ListSourcesQuery,
   type ListSourcesResult,
+  encodeSourceCursor,
   type UpsertSourceResult,
   type GraphEvent,
   type GraphEventFeed,
@@ -183,6 +184,9 @@ export class InMemoryGraphStore implements GraphStore {
   private sourceRows = new Map<string, GraphSource & { contentText: string; metadata: Record<string, unknown> }>();
   /** Owner scope is internal metadata, mirroring owner_id columns in Postgres. */
   private sourceOwnerIds = new Map<string, string | null>();
+  /** Insertion order of sources, which listSources pages by: unlike createdAt, two never tie. */
+  private sourceSeq = new Map<string, number>();
+  private nextSourceSeq = 0;
   /** sourceId → the caller's own id, for sources written through upsertSource. */
   private sourceExternalIds = new Map<string, string>();
   private textUnits = new Map<string, TextUnit>();
@@ -373,6 +377,7 @@ export class InMemoryGraphStore implements GraphStore {
     const units = splitTextUnits(source.id, input.contentText);
 
     this.sourceRows.set(source.id, source);
+    this.sourceSeq.set(source.id, (this.nextSourceSeq += 1));
     this.sourceOwnerIds.set(source.id, ownerScope(context).ownerId);
     if (externalId !== null) this.sourceExternalIds.set(source.id, externalId);
     for (const unit of units) {
@@ -400,23 +405,32 @@ export class InMemoryGraphStore implements GraphStore {
       .map(({ contentText: _contentText, ...row }) => row);
   }
 
-  listSources(input: ListSourcesInput, context?: GraphOperationContext): ListSourcesResult {
-    const limit = input.limit ?? 100;
-    const offset = input.offset ?? 0;
+  listSources(input: ListSourcesQuery, context?: GraphOperationContext): ListSourcesResult {
+    const seq = (id: string) => this.sourceSeq.get(id) ?? 0;
+    const after = input.after ? Number(input.after.at) : 0;
     const matching = [...this.sourceRows.values()]
       .filter((row) =>
-        this.isReadableOwner(this.sourceOwnerIds.get(row.id), context) && matchesMetadataFilter(row.metadata, input.metadata))
-      .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id));
+        this.isReadableOwner(this.sourceOwnerIds.get(row.id), context)
+        && matchesMetadataFilter(row.metadata, input.metadata)
+        && seq(row.id) > after)
+      .sort((left, right) => seq(left.id) - seq(right.id));
+    const page = matching.slice(0, input.limit);
+    const onPage = new Set(page.map((row) => row.id));
     const unitCounts = new Map<string, number>();
-    for (const unit of this.textUnits.values()) unitCounts.set(unit.sourceId, (unitCounts.get(unit.sourceId) ?? 0) + 1);
-    const sources = matching.slice(offset, offset + limit).map(({ contentText: _contentText, ...row }) => ({
+    for (const unit of this.textUnits.values()) {
+      if (onPage.has(unit.sourceId)) unitCounts.set(unit.sourceId, (unitCounts.get(unit.sourceId) ?? 0) + 1);
+    }
+    const sources = page.map(({ contentText: _contentText, ...row }) => ({
       ...row,
       metadata: { ...row.metadata },
       externalId: this.sourceExternalIds.get(row.id) ?? null,
       textUnitCount: unitCounts.get(row.id) ?? 0,
     }));
-    const next = offset + sources.length;
-    return { sources, total: matching.length, nextOffset: next < matching.length ? next : null };
+    const last = page.at(-1);
+    return {
+      sources,
+      nextCursor: last && matching.length > input.limit ? encodeSourceCursor({ at: String(seq(last.id)), id: last.id }) : null,
+    };
   }
 
   readSource(
@@ -2440,6 +2454,7 @@ export class InMemoryGraphStore implements GraphStore {
       this.sourceRows.delete(sourceId);
       this.sourceOwnerIds.delete(sourceId);
       this.sourceExternalIds.delete(sourceId);
+      this.sourceSeq.delete(sourceId);
       this.recordEvent("delete_source", sourceId, context);
       deleted += 1;
       freedBytes += bytes;
@@ -2526,6 +2541,7 @@ export class InMemoryGraphStore implements GraphStore {
       this.sourceRows.delete(sourceId);
       this.sourceOwnerIds.delete(sourceId);
       this.sourceExternalIds.delete(sourceId);
+      this.sourceSeq.delete(sourceId);
     }
 
     for (const [viewId, view] of this.graphViews) {
