@@ -238,7 +238,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
       "/v1/sources/list": {
         post: {
           summary: "List every source in the graph, oldest first, a page at a time",
-          description: "Each source appears without its text, with the caller's id for it (externalId) and how many text units it holds. Pass the previous page's nextCursor as cursor. A source added or replaced while you page appears at the end; a replaced source gets a new id, so key what you collect on externalId. Takes the same metadata filter as search and grep. An admin token must name the graph with X-Trove-Space. Read a source's text with POST /v1/source.",
+          description: "Each source appears without its text, with the caller's id for it (externalId) and how many text units it holds. Pass the previous page's nextCursor as cursor. A source added or replaced while you page appears at the end; a replaced source gets a new id, so key what you collect on externalId, or on id when externalId is null. Takes the same metadata filter as search and grep. An admin token must name the graph with X-Trove-Space. Read a source's text with POST /v1/source.",
           requestBody: body(listSourcesInputSchema),
           responses: {
             "200": ok("{ sources, nextCursor }", {
