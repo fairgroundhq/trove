@@ -11,6 +11,7 @@ import {
   grepInputSchema,
   ingestInputSchema,
   readSourceInputSchema,
+  listSourcesInputSchema,
   recallInputSchema,
   searchInputSchema,
   upsertSourceInputSchema,
@@ -28,7 +29,7 @@ export const ERROR_CODES: Record<string, string> = {
   space_not_found: "X-Trove-Space names a graph that doesn't exist.",
   space_forbidden: "The caller may not use that graph (a pinned key aimed at another graph, or a non-admin).",
   space_suspended: "The graph or its org is suspended.",
-  space_required: "A team is active, so the write must name `space`.",
+  space_required: "A team is active, so the write must name `space`; or an admin token listing sources named no graph with X-Trove-Space.",
   invalid_header_combination: "X-Trove-Impersonate can't be combined with X-Trove-Space or X-Trove-Org.",
   secret_in_write: "The text looks like it contains a credential; nothing was saved.",
   credential_in_team_write: "The team-space text looks like it contains a credential; nothing was saved.",
@@ -232,6 +233,40 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           description: `${metadataFilterDescription} Scope graph:read.`,
           requestBody: body(grepInputSchema),
           responses: { "200": ok("{ matches, truncated }"), ...errors(400, 401, 403, 404, 429) },
+        },
+      },
+      "/v1/sources/list": {
+        post: {
+          summary: "List every source in the graph, oldest first, a page at a time",
+          description: "Each source appears without its text, with the caller's id for it (externalId) and how many text units it holds. Pass the previous page's nextCursor as cursor. A source added or replaced while you page appears at the end; a replaced source gets a new id, so key what you collect on externalId. Takes the same metadata filter as search and grep. An admin token must name the graph with X-Trove-Space. Read a source's text with POST /v1/source.",
+          requestBody: body(listSourcesInputSchema),
+          responses: {
+            "200": ok("{ sources, nextCursor }", {
+              type: "object",
+              required: ["sources", "nextCursor"],
+              properties: {
+                sources: {
+                  type: "array",
+                  items: {
+                    allOf: [
+                      { $ref: "#/components/schemas/Source" },
+                      {
+                        type: "object",
+                        properties: {
+                          externalId: { type: ["string", "null"] },
+                          textUnitCount: { type: "integer" },
+                          mimeType: { type: "string" },
+                          byteSize: { type: "integer" },
+                        },
+                      },
+                    ],
+                  },
+                },
+                nextCursor: { type: ["string", "null"], description: "Pass back as cursor for the next page; null on the last one." },
+              },
+            }),
+            ...errors(400, 401, 403),
+          },
         },
       },
       "/v1/source": {
